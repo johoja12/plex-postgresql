@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.26] - 2026-12-01
+
+### Changed
+- Updated upstream base Docker images (linuxserver/plex:latest / plexinc/pms-docker:latest).
+
 ### v1.3.17-clusterplex.62 (2026-11-27)
 
 Blobs, and the last of Plex's UNIQUE indexes. Plex's blobs database (`com.plexapp.plugins.library.blobs.db`, table `blobs`) is where PMS keeps subtitles it downloads on demand, intro and credits detection data and sonic analysis; its server binary names those and no image (`Subtitle: Saved sub of %zu bytes to blob db.`, `DatabaseMigrationsClearAllIntroBlobs`, `Found album %d with missing sonic blobs`). Posters and artwork are files in its bundles and its PhotoTranscoder cache, which no table lists. The README and the migration scripts said "thumbnails and artwork"; they say what it holds now.
