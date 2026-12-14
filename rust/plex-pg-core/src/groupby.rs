@@ -4,6 +4,7 @@
 ///   - All non-aggregate SELECT columns must appear in GROUP BY
 ///   - SELECT DISTINCT → remove GROUP BY entirely
 ///   - ORDER BY col that has an aggregate in SELECT → replace with aggregate expr
+///   - ORDER BY a column the GROUP BY does not settle → min() of it
 use std::ops::ControlFlow;
 
 use sqlparser::ast::*;
@@ -132,6 +133,36 @@ fn transform_query(q: &mut Query) {
         // Recurse into subqueries in FROM
         for twj in &mut sel.from {
             transform_table_with_joins(twj);
+        }
+    }
+
+    // ORDER BY a column the grouping does not settle. SQLite takes such a
+    // column from some row of the group; PostgreSQL refuses the statement
+    // ("must appear in the GROUP BY clause or be used in an aggregate
+    // function"). Plex's music pages ask this way: an artist's popular
+    // tracks are `group by lower(metadata_items.title) order by ...,
+    // grandparents.title_sort, parents.title_sort, parents.year, ...`, and
+    // every artist page and every `group=title` listing answered 500
+    // (2026-12-13: the first music section on PostgreSQL). The selected id
+    // joins the GROUP BY above, which settles metadata_items' own columns
+    // (its primary key), but not the joined albums' and artists'. Each such
+    // column is read through min(): one value per group, as SQLite gives,
+    // and no group is split, which adding the joined ids would do to a
+    // statement that selects only aggregates.
+    if is_select && has_group_by && !has_distinct {
+        let grouped: Vec<Expr> = match q.body.as_ref() {
+            SetExpr::Select(sel) => match &sel.group_by {
+                GroupByExpr::Expressions(exprs, _) => exprs.clone(),
+                _ => vec![],
+            },
+            _ => vec![],
+        };
+        if let Some(ob) = &mut q.order_by {
+            if let OrderByKind::Expressions(exprs) = &mut ob.kind {
+                for oe in exprs.iter_mut() {
+                    settle_ungrouped_columns(&mut oe.expr, &grouped);
+                }
+            }
         }
     }
 
@@ -431,6 +462,94 @@ fn find_agg_for_expr(expr: &Expr, agg_map: &AggMap) -> Option<Expr> {
         }
     }
     None
+}
+
+// ─── ORDER BY columns outside the grouping ───────────────────────────────────
+
+/// Wraps in `min()` every `table.column` of an ORDER BY expression that the
+/// GROUP BY list `grouped` does not settle. A column is settled when the
+/// list holds it, holds its table's `id` (Plex's primary key everywhere, so
+/// PostgreSQL reads the table's other columns as dependent on it), or holds
+/// the expression it stands in (`lower(t.title)` grouped and ordered by).
+/// Left alone: an unqualified name (a select alias, or a column PostgreSQL
+/// resolves itself), anything inside an aggregate or a window function, and
+/// a subquery. A GROUP BY that names a bare `id` or the bare column settles
+/// it too: which table it means is PostgreSQL's to say, and a statement
+/// that runs today must not change.
+fn settle_ungrouped_columns(expr: &mut Expr, grouped: &[Expr]) {
+    if grouped.iter().any(|g| exprs_equivalent(expr, g)) {
+        return;
+    }
+    match expr {
+        Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            if !column_is_grouped(&parts[0].value, &parts[1].value, grouped) {
+                let column = std::mem::replace(expr, _make_null());
+                *expr = make_min(column);
+            }
+        }
+        Expr::Nested(inner)
+        | Expr::UnaryOp { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. } => settle_ungrouped_columns(inner, grouped),
+        Expr::BinaryOp { left, right, .. } => {
+            settle_ungrouped_columns(left, grouped);
+            settle_ungrouped_columns(right, grouped);
+        }
+        Expr::Function(func) => {
+            if is_aggregate_name(&func_name_str(func)) || func.over.is_some() {
+                return;
+            }
+            if let FunctionArguments::List(ref mut al) = func.args {
+                for arg in al.args.iter_mut() {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg {
+                        settle_ungrouped_columns(e, grouped);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the GROUP BY list settles `table.column`: see
+/// [`settle_ungrouped_columns`].
+fn column_is_grouped(table: &str, column: &str, grouped: &[Expr]) -> bool {
+    let (table, column) = (table.to_lowercase(), column.to_lowercase());
+    grouped.iter().any(|g| {
+        let mut g = g;
+        while let Expr::Nested(inner) = g {
+            g = inner;
+        }
+        match g {
+            Expr::Identifier(ident) => {
+                let name = ident.value.to_lowercase();
+                name == "id" || name == column
+            }
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                let name = parts[1].value.to_lowercase();
+                parts[0].value.to_lowercase() == table && (name == "id" || name == column)
+            }
+            _ => false,
+        }
+    })
+}
+
+/// `min(<expr>)`.
+fn make_min(expr: Expr) -> Expr {
+    Expr::Function(Function {
+        name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("min"))]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))],
+            clauses: vec![],
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+    })
 }
 
 // ─── HAVING alias expansion ───────────────────────────────────────────────────
@@ -759,5 +878,85 @@ mod tests {
             "t.id should appear exactly once in GROUP BY, got: {}",
             r.sql
         );
+    }
+
+    /// An artist page's popular tracks, as Plex asks for them (2026-12-13:
+    /// every artist page of the first music section answered 500). The
+    /// joined album's and artist's columns in the ORDER BY are read through
+    /// min(); the track's own stay bare, settled by the id the SELECT adds
+    /// to the GROUP BY.
+    #[test]
+    fn rewrite_groupby__order_by_joined_columns_under_group_by_title() {
+        let r = translate(
+            "select metadata_items.id from metadata_items \
+             join metadata_items as parents on parents.id=metadata_items.parent_id \
+             join metadata_items as grandparents on grandparents.id=parents.parent_id \
+             where metadata_items.library_section_id in (69) and (metadata_items.metadata_type=10 \
+             and grandparents.id=cast('65772' as integer) and metadata_items.rating_count>=1) \
+             group by lower(metadata_items.title) \
+             order by metadata_items.rating_count desc, grandparents.title_sort collate icu_root asc, \
+             parents.title_sort collate icu_root asc, parents.year asc, metadata_items.absolute_index asc, \
+             metadata_items.`index` asc, metadata_items.title_sort collate icu_root asc, metadata_items.id asc \
+             limit 6",
+        )
+        .unwrap();
+        let sql = r.sql.to_lowercase();
+        for want in [
+            "min(grandparents.title_sort)",
+            "min(parents.title_sort)",
+            "min(parents.year)",
+            "group by lower(metadata_items.title), metadata_items.id",
+            "order by metadata_items.rating_count desc",
+            "metadata_items.absolute_index asc",
+        ] {
+            assert!(sql.contains(want), "want {want:?} in: {}", r.sql);
+        }
+        for unwanted in [
+            "min(metadata_items.rating_count)",
+            "min(metadata_items.title_sort)",
+            "min(metadata_items.id)",
+            "min(min(",
+        ] {
+            assert!(!sql.contains(unwanted), "no {unwanted:?} in: {}", r.sql);
+        }
+    }
+
+    /// A statement that selects only aggregates keeps its groups: the
+    /// ordering column is read through min(), not added to the GROUP BY.
+    #[test]
+    fn rewrite_groupby__order_by_ungrouped_column_keeps_the_groups() {
+        let r = translate(
+            "select count(*) from metadata_items \
+             join metadata_items as parents on parents.id=metadata_items.parent_id \
+             group by lower(metadata_items.title) order by parents.year desc, metadata_items.title_sort asc",
+        )
+        .unwrap();
+        let sql = r.sql.to_lowercase();
+        assert!(
+            sql.contains("group by lower(metadata_items.title) order by"),
+            "{}",
+            r.sql
+        );
+        assert!(sql.contains("min(parents.year)"), "{}", r.sql);
+        assert!(sql.contains("min(metadata_items.title_sort)"), "{}", r.sql);
+    }
+
+    /// What the grouping settles is left as written: the grouped column,
+    /// the grouped expression, a column of a table grouped by its id, an
+    /// aggregate, and an unqualified name.
+    #[test]
+    fn rewrite_groupby__order_by_grouped_columns_left_alone() {
+        for sql_in in [
+            "select parents.id, count(*) from metadata_items join metadata_items as parents on parents.id=metadata_items.parent_id group by parents.id order by parents.title_sort asc",
+            "select metadata_items.year, count(*) from metadata_items group by metadata_items.year order by metadata_items.year desc",
+            "select count(*) from metadata_items group by lower(metadata_items.title) order by lower(metadata_items.title) asc",
+            "select metadata_item_id, max(viewed_at) from metadata_item_views group by metadata_item_id order by max(metadata_item_views.viewed_at) desc",
+            "select tags.id, count(*) as cnt from tags group by tags.id order by cnt desc",
+            "select id, count(*) from metadata_items group by id order by metadata_items.title_sort asc",
+        ] {
+            let r = translate(sql_in).unwrap();
+            let sql = r.sql.to_lowercase();
+            assert!(!sql.contains("min("), "nothing to settle in {sql_in:?}, got: {}", r.sql);
+        }
     }
 }
