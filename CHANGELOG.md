@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### v1.3.17-clusterplex.63 (2026-12-13)
+
+An artist's page in a music library. Opening an artist in a Plex music section (an audiobook library on the music scanner is one) answered "Something went wrong": `GET /library/metadata/<artist>?includePopularLeaves=1` was a 500, and so was every listing of the section grouped by title or guid (`/library/sections/<id>/all?type=10&group=title`, `type=9&group=title`, `type=10&group=guid`). PostgreSQL refused the statement behind each: `column "grandparents.title_sort" must appear in the GROUP BY clause or be used in an aggregate function` (and the same for `parents.title_sort`).
+
+- **An ORDER BY column the GROUP BY does not settle is read through `min()`** (`rust/plex-pg-core/src/groupby.rs`). Plex groups tracks by `lower(metadata_items.title), metadata_items.id` and orders by the album's and the artist's columns (`grandparents.title_sort`, `parents.title_sort`, `parents.year`, `parents."index"`). SQLite takes any row's value for those; PostgreSQL takes one only where the GROUP BY names the column or its table's primary key. The rewriter had settled the SELECT list and left the ORDER BY as written. It now wraps in `min()` each `table.column` of the ORDER BY that the GROUP BY does not settle, through casts, `COLLATE`, parentheses, operators and plain function calls. Within one group these columns hold one value (a track has one album and one artist), so the order is the one SQLite gave.
+- **What is left as written:** a column the GROUP BY names, a column of a table grouped by its `id`, an unqualified name (it may be a SELECT alias), an aggregate, a window function, a subquery, and any statement with `DISTINCT` (its ORDER BY must match the SELECT list).
+- Checked with the rewriter's own tests on the three shapes, with `EXPLAIN` of the rewritten statements on the PostgreSQL the live server uses, and on the two-server rig against `.62` (`scripts/upgrade-rig`, a music section of two artists, four albums and twelve tracks, two of them sharing a title): the artist page and the four grouped listings answer 500 on `.62` and 200 here, a listing grouped by title returns all twelve tracks, 200 of 200 `/library/sections` probes answer 200 on both, and of 431 compared calls the only differences are the row ids of one recently-added hub. PostgreSQL logged the two GROUP BY errors ten times on `.62` and never here, and no error that `.62` does not log.
+- **Known, not fixed here:** `/hubs/metadata/<id>/related` answers 500 on both for an artist the Plex Music agent matched (`nondeterministic collations are not supported for ILIKE`).
+
 ## [1.3.29] - 2026-12-08
 
 ### Changed
