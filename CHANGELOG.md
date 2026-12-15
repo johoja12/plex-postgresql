@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.30] - 2026-12-15
+
+### Changed
+- Updated upstream base Docker images (linuxserver/plex:latest / plexinc/pms-docker:latest).
+
 ### v1.3.17-clusterplex.63 (2026-12-13)
 
 An artist's page in a music library. Opening an artist in a Plex music section (an audiobook library on the music scanner is one) answered "Something went wrong": `GET /library/metadata/<artist>?includePopularLeaves=1` was a 500, and so was every listing of the section grouped by title or guid (`/library/sections/<id>/all?type=10&group=title`, `type=9&group=title`, `type=10&group=guid`). PostgreSQL refused the statement behind each: `column "grandparents.title_sort" must appear in the GROUP BY clause or be used in an aggregate function` (and the same for `parents.title_sort`).

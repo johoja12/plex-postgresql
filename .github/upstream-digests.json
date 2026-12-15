@@ -1,4 +1,4 @@
 {
-  "linuxserver/plex:latest": "sha256:45555824a9d1559dea24d68a41fa2feed4dfccd584a87314530add33585451ea",
+  "linuxserver/plex:latest": "sha256:cccb24c602dffb1b157d6170827bfde7947823e9dffcb4e3a13736edc373c8a8",
   "plexinc/pms-docker:latest": "sha256:78be67b5a53da4ca21c9c78614486b9e54a39715f2c4eb558b451c7ff49e02ff"
 }
